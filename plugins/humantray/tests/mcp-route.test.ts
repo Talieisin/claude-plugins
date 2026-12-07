@@ -88,7 +88,9 @@ describe('reading the claude-artifacts replies', () => {
     const want = [{ path: '', read: 'owner', write: 'owner' }]
     const reply = (rules: unknown[]) => ok(mcpDocsReply({ count: rules.length, version: 'v' }, rules))
     expect(parseRules(reply(want), want)).toBe('same')
+    expect(parseRules(reply([{ write: 'owner', path: '', read: 'owner' }]), want)).toBe('same')
     expect(parseRules(reply([{ path: '', read: 'view', write: 'owner' }]), want)).toBe('other')
+    expect(parseRules(reply([{ ...want[0], extra: 1 }]), want)).toBe('other')
     expect(parseRules(ok('{"count":0,"version":"v"}'), want)).toBe('other')
     expect(parseRules(ok(mcpDocsReply({ count: 2, version: 'v' }, want)), want)).toBe('unknown')
     expect(parseRules(ok('Something else entirely happened.'), want)).toBe('unknown')

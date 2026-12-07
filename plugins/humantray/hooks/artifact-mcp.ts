@@ -297,7 +297,7 @@ export async function getDoc($: EngineInterface, prefix: string, url: string, co
 /**
  * A filtered read of up to `limit` documents (100 unless told), in the
  * built-in route's query shape. A page that stops short with more to follow
- * is followed, at most ten pages, so a read is never cut silently below the
+ * is followed, at most 50 pages, so a read is never cut silently below the
  * limit the caller asked for.
  */
 export async function queryDocs(
@@ -315,15 +315,15 @@ export async function queryDocs(
   const limit = query.limit ?? 100
   input.limit = limit
   const docs: McpDoc[] = []
-  for (let page = 0; page < 10; page++) {
+  for (let page = 0; page < 50; page++) {
     const read = parseQuery(await callTool($, input))
     if (read.kind !== 'ok') return read
     docs.push(...read.docs)
     if (read.next === undefined || docs.length >= limit) return { kind: 'ok', docs: docs.slice(0, limit) }
+    // The next page is asked for with the same arguments, as the server's cursors expect.
     input.cursor = read.next
-    input.limit = limit - docs.length
   }
-  return { kind: 'unavailable', why: 'the query did not end within 10 pages' }
+  return { kind: 'unavailable', why: 'the query did not end within 50 pages' }
 }
 
 /** Writes a whole document: a create when `ifVersion` is absent, else pinned. `asLevel` tests the rules as a lower role. */
@@ -378,7 +378,21 @@ export async function listPage(
   return { kind: 'ok', ...read }
 }
 
-const sameRules = (rules: unknown, want: readonly unknown[]): boolean => JSON.stringify(rules) === JSON.stringify(want)
+/** One rule as `path read write`, whatever the order of its keys; any other key makes it another rule. */
+const ruleKey = (rule: unknown): string | undefined => {
+  if (!isRecord(rule)) return undefined
+  const keys = Object.keys(rule).sort().join(',')
+  return keys === 'path,read,write' ? JSON.stringify([rule.path, rule.read, rule.write]) : undefined
+}
+
+/** Whether two lists of rules are the same rules in the same order. */
+const sameRules = (rules: unknown, want: readonly unknown[]): boolean =>
+  Array.isArray(rules) &&
+  rules.length === want.length &&
+  rules.every((rule, n) => {
+    const key = ruleKey(rule)
+    return key !== undefined && key === ruleKey(want[n])
+  })
 
 /** Whether a declaration is exactly the page's: the database under these rules, and the user. */
 function declaresPage(capabilities: unknown, rules: readonly unknown[]): boolean {
