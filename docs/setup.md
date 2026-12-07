@@ -262,6 +262,11 @@ two places that read the same store:
   `/humantray-viewer off` stops it. This is the main way to follow cloud
   sessions; the page is the fallback when the viewer is not running.
 
+Both reach the pages through Claude Code's built-in artifact tools or, in a
+session where the `claude-artifacts` MCP server has replaced those tools,
+through that server's tools (humantray 0.3.1 or later). Nothing needs
+setting up for either.
+
 A lead uses the tray only with `cloud` 0.35.0 or later, and only for what its
 skill allows: an FYI, a step you agreed to take part in, or a chance to object
 to a decision it has already recorded. Workers raise only what their lead names;

@@ -67,7 +67,7 @@ async function publish(
     return { error: `the page copy could not be written (${String(error)})` }
   }
   try {
-    const published = await publishPage($, copy, url)
+    const published = await publishPage($, copy, url, title)
     if (published.kind === 'unviewed') return { unviewed: published.text }
     if (published.kind === 'refused') {
       return { error: `the publish was refused (${published.text}). Run /humantray-page from a cloud session.` }
