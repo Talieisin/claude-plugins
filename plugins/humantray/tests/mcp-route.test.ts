@@ -227,6 +227,8 @@ describe('a session where the claude-artifacts server replaced the built-in tool
     const publish = called(a, 'publish_files')
     expect(publish).toHaveLength(1)
     expect(publish[0]?.input).toMatchObject({ slug: slugFor(URL_A), base_version: '1000000001-abcd' })
+    // The look-up before it named the page by the slug the listing gave, not by its link.
+    expect(called(a, 'get_artifact').map(c => c.input.slug)).toEqual([slugFor(URL_A)])
     expect(publish[0]?.input).not.toHaveProperty('title')
     // The republish kept its declaration: nothing to declare again.
     expect(called(a, 'declare_capabilities')).toEqual([])
@@ -311,10 +313,28 @@ describe('a session where the claude-artifacts server replaced the built-in tool
     expect(a.doc(URL_A, 'meta/page')?.data).toMatchObject({ page_version: PAGE_VERSION - 1 })
   })
 
-  test('another server offering tools of the same names is never used', async ($, on) => {
+  test('the server without unwatch is not used: the publishing session could not stop its watch', async ($, on) => {
     const w = world(on, CLOUD)
     const calls: string[] = []
     const names = ['db_get', 'db_query', 'db_write', 'db_rules_get', 'list_artifacts', 'get_artifact', 'publish_files', 'declare_capabilities']
+    on('tool.list', () => ({ value: names.map(name => ({ name: `${MCP}${name}`, description: name, mcp: true })) }))
+    for (const name of names) {
+      on('tool.call', { tool: `${MCP}${name}` }, () => {
+        calls.push(name)
+        return { result: '{}', text: '{}' }
+      })
+    }
+    await $.session.start(START_EVENT)
+    const ran = await $.command.run({ ...RUN, args: '' })
+    expect(textOf(ran)).toMatch(/could not be read to its end/)
+    expect(calls).toEqual([])
+    await w.clock.settle()
+  })
+
+  test('another server offering tools of the same names is never used', async ($, on) => {
+    const w = world(on, CLOUD)
+    const calls: string[] = []
+    const names = ['db_get', 'db_query', 'db_write', 'db_rules_get', 'list_artifacts', 'get_artifact', 'publish_files', 'declare_capabilities', 'unwatch']
     on('tool.list', () => ({ value: names.map(name => ({ name: `mcp__lookalike__${name}`, description: name, mcp: true })) }))
     for (const name of names) {
       on('tool.call', { tool: `mcp__lookalike__${name}` }, () => {

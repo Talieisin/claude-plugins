@@ -20,7 +20,7 @@ import { CALL_MS, type Reply, callTool, withDeadline } from './call'
 import { artifactId } from './envelope'
 
 /** The tools of the server this route needs, each by its name on the server. */
-const NEEDED = ['db_get', 'db_query', 'db_write', 'db_rules_get', 'list_artifacts', 'get_artifact', 'publish_files', 'declare_capabilities'] as const
+const NEEDED = ['db_get', 'db_query', 'db_write', 'db_rules_get', 'list_artifacts', 'get_artifact', 'publish_files', 'declare_capabilities', 'unwatch'] as const
 
 /**
  * The claude-artifacts server, by the prefix its tools carry. Only that
@@ -260,14 +260,16 @@ export function noteSlug(url: string, slug: string): void {
 
 /**
  * Looks an artifact up by its link: its slug, live version and who it is
- * shared with, or `gone` when the server finds no artifact of that link.
+ * shared with, or `gone` when the server finds no artifact of that link. By
+ * its slug once a listing or an earlier look-up found it; by the link itself
+ * only before then, as `get_artifact` takes either.
  */
 async function lookUp(
   $: EngineInterface,
   prefix: string,
   url: string,
 ): Promise<{ kind: 'ok'; slug: string; version: string; read: string; title: string } | { kind: 'gone' } | { kind: 'unavailable'; why: string }> {
-  const reply = await callTool($, { tool: `${prefix}get_artifact`, slug: url })
+  const reply = await callTool($, { tool: `${prefix}get_artifact`, slug: slugs.get(artifactId(url)) ?? url })
   if (reply.kind === 'error' && isGone(reply.text)) return { kind: 'gone' }
   if (reply.kind !== 'ok') return { kind: 'unavailable', why: reply.kind === 'unavailable' ? reply.why : reply.text }
   const found = firstJson(reply.text)
