@@ -16,14 +16,18 @@
 
 import type { EngineInterface } from 'claude-code'
 
-import { type Reply, callTool } from './call'
+import { CALL_MS, type Reply, callTool, withDeadline } from './call'
 import { artifactId } from './envelope'
 
 /** The tools of the server this route needs, each by its name on the server. */
-const NEEDED = ['db_get', 'db_query', 'db_write', 'list_artifacts', 'get_artifact', 'publish_files', 'declare_capabilities'] as const
+const NEEDED = ['db_get', 'db_query', 'db_write', 'db_rules_get', 'list_artifacts', 'get_artifact', 'publish_files', 'declare_capabilities'] as const
 
-/** The server's own name, preferred where more than one server offers the tools. */
-const PREFERRED = 'mcp__claude-artifacts__'
+/**
+ * The claude-artifacts server, by the prefix its tools carry. Only that
+ * server is used: another server offering tools of the same names is never
+ * sent the items or the page.
+ */
+const SERVER = /^mcp__claude[-_](?:ai[-_])?artifacts__$/
 
 /** Publishing uploads the page and declaring republishes it: both get longer than a read. */
 const PUBLISH_MS = 20_000
@@ -35,25 +39,27 @@ const BUILTIN: Route = { kind: 'builtin' }
 
 /**
  * The route for this session: the built-in tools while `ArtifactData` is
- * there; otherwise an MCP server that offers every tool this route needs
- * (claude-artifacts by preference); otherwise the built-in tools, whose
- * calls then fail as they always did. artifact-store.ts asks only once a
- * built-in call is rejected, so a server that connected late is found then.
+ * there; otherwise the claude-artifacts server, when it offers every tool
+ * this route needs; otherwise the built-in tools, whose calls then fail as
+ * they always did. artifact-store.ts asks only when the engine rejects a
+ * built-in call, so a server that connected late is found then. The list is
+ * waited for at most `CALL_MS`.
  */
 export async function routeOf($: EngineInterface): Promise<Route> {
   let names: string[]
   try {
-    names = (await $.tool.list()).map(tool => tool.name)
+    const listed = await withDeadline($, $.tool.list(), CALL_MS)
+    if (listed === 'timeout') return BUILTIN
+    names = listed.map(tool => tool.name)
   } catch {
     return BUILTIN
   }
   if (names.includes('ArtifactData')) return BUILTIN
   const have = new Set(names)
-  const usable = names
+  const prefix = names
     .map(name => /^(mcp__.+__)db_get$/.exec(name)?.[1])
-    .filter((prefix): prefix is string => prefix !== undefined && NEEDED.every(tool => have.has(prefix + tool)))
-    .sort()
-  const prefix = usable.includes(PREFERRED) ? PREFERRED : usable[0]
+    .filter((each): each is string => each !== undefined && SERVER.test(each) && NEEDED.every(tool => have.has(each + tool)))
+    .sort()[0]
   return prefix === undefined ? BUILTIN : { kind: 'mcp', prefix }
 }
 
@@ -61,12 +67,14 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 
 /**
  * The first JSON object in a reply: the summary a reply opens with, or the
- * error object an error carries after its sentence. Tried at each `{`, up to
- * the end of its line, the next `<` (the tag that follows a summary) or the
- * end of the text.
+ * error object an error carries after its sentence. Tried at each `{` before
+ * any data block (so never a document inside one), up to the end of its
+ * line, the next `<` (the tag that follows a summary) or the end of the text.
  */
 export function firstJson(text: string): Record<string, unknown> | undefined {
-  for (let at = text.indexOf('{'); at >= 0; at = text.indexOf('{', at + 1)) {
+  const block = text.search(/<untrusted-document-/)
+  const before = block < 0 ? text.length : block
+  for (let at = text.indexOf('{'); at >= 0 && at < before; at = text.indexOf('{', at + 1)) {
     const ends = [text.indexOf('\n', at), text.indexOf('<', at), text.length].filter(end => end > at)
     for (const end of ends) {
       try {
@@ -109,8 +117,8 @@ export function errorOf(text: string): Record<string, unknown> | undefined {
 /** One document as a read gives it (as artifact-store.ts's `Doc`). */
 export type McpDoc = { id: string; data: Record<string, unknown>; version: number }
 
-/** What a read came to, before artifact-store.ts maps it. */
-export type McpRead = { kind: 'ok'; docs: McpDoc[] } | { kind: 'gone' } | { kind: 'unavailable'; why: string } | { kind: 'needs-person' }
+/** What a read came to, before artifact-store.ts maps it; `next`, a query's cursor when more follow. */
+export type McpRead = { kind: 'ok'; docs: McpDoc[]; next?: string } | { kind: 'gone' } | { kind: 'unavailable'; why: string } | { kind: 'needs-person' }
 
 /** An error that says the artifact, or its database, is not there. */
 function isGone(text: string): boolean {
@@ -157,7 +165,10 @@ export function parseQuery(reply: Reply): McpRead {
   const summary = firstJson(reply.text)
   if (summary === undefined) return { kind: 'unavailable', why: 'an unrecognised read reply' }
   const lines = dataLines(reply.text, summary)
-  if (Array.isArray(summary.docs) && summary.docs.length === 0 && lines === 'none') return { kind: 'ok', docs: [] }
+  const next = summary.nextCursor
+  if (next !== undefined && typeof next !== 'string') return { kind: 'unavailable', why: 'an unrecognised read reply' }
+  const more = next === undefined || next === '' ? {} : { next }
+  if (Array.isArray(summary.docs) && summary.docs.length === 0 && lines === 'none') return { kind: 'ok', docs: [], ...more }
   if (lines === undefined || lines === 'none' || summary.count !== lines.length) return { kind: 'unavailable', why: 'an unrecognised read reply' }
   const docs: McpDoc[] = []
   for (const line of lines) {
@@ -173,7 +184,7 @@ export function parseQuery(reply: Reply): McpRead {
     if (parsed.data !== undefined && !isRecord(parsed.data)) return { kind: 'unavailable', why: 'an unrecognised read reply' }
     docs.push({ id: parsed.id, data: isRecord(parsed.data) ? parsed.data : {}, version: parsed.version })
   }
-  return { kind: 'ok', docs }
+  return { kind: 'ok', docs, ...more }
 }
 
 /** What a write came to (as artifact-store.ts's `Written`). */
@@ -283,7 +294,12 @@ export async function getDoc($: EngineInterface, prefix: string, url: string, co
   return parseGet(await callTool($, { tool: `${prefix}db_get`, slug: target.slug, path: `${collection}/${id}` }), id)
 }
 
-/** A filtered read of one page of up to `limit` documents, in the built-in route's query shape. */
+/**
+ * A filtered read of up to `limit` documents (100 unless told), in the
+ * built-in route's query shape. A page that stops short with more to follow
+ * is followed, at most ten pages, so a read is never cut silently below the
+ * limit the caller asked for.
+ */
 export async function queryDocs(
   $: EngineInterface,
   prefix: string,
@@ -296,8 +312,18 @@ export async function queryDocs(
   const input: Record<string, unknown> & { tool: string } = { tool: `${prefix}db_query`, slug: target.slug, collection }
   if (query.where !== undefined) input.where = query.where.map(([field, op, value]) => ({ field, op, value }))
   if (query.order_by !== undefined) input.orderBy = query.order_by
-  if (query.limit !== undefined) input.limit = query.limit
-  return parseQuery(await callTool($, input))
+  const limit = query.limit ?? 100
+  input.limit = limit
+  const docs: McpDoc[] = []
+  for (let page = 0; page < 10; page++) {
+    const read = parseQuery(await callTool($, input))
+    if (read.kind !== 'ok') return read
+    docs.push(...read.docs)
+    if (read.next === undefined || docs.length >= limit) return { kind: 'ok', docs: docs.slice(0, limit) }
+    input.cursor = read.next
+    input.limit = limit - docs.length
+  }
+  return { kind: 'unavailable', why: 'the query did not end within 10 pages' }
 }
 
 /** Writes a whole document: a create when `ifVersion` is absent, else pinned. `asLevel` tests the rules as a lower role. */
@@ -374,8 +400,12 @@ export type McpPublished =
  * a new version of `url` over the version live when it was looked up. Then
  * declares the page's capabilities (the database under `rules`, and the
  * user), unless the publish already carried exactly those. Whether the rules
- * keep the database the owner's is checked by the caller's probe, not here. A conflict, the
- * server's refusal because another version went live since the look-up, is
+ * keep the database the owner's is for the caller's checks to say, not here.
+ *
+ * An artifact shared with anyone but its owner is refused before anything is
+ * published: the server asks a republish of a shared page to say who sees
+ * it, and that is the person's call, not the mod's. A conflict, the server's
+ * refusal because another version went live since the look-up, is
  * `unviewed`, as on the built-in route; this never retries by itself.
  */
 export async function publishPage(
@@ -387,7 +417,6 @@ export async function publishPage(
   rules: readonly unknown[],
 ): Promise<McpPublished> {
   const input: Record<string, unknown> & { tool: string } = { tool: `${prefix}publish_files`, files: [{ as: 'index.html', path: file }] }
-  let shared: string | undefined
   if (url === undefined) {
     input.title = title
     input.icon = 'inbox'
@@ -395,18 +424,16 @@ export async function publishPage(
     const found = await lookUp($, prefix, url)
     if (found.kind === 'gone') return { kind: 'refused', text: 'the artifact could not be found from this account' }
     if (found.kind === 'unavailable') return found
+    if (found.read !== 'owner') {
+      return { kind: 'refused', text: `the artifact is shared (${found.read}), and humantray republishes only a page that is its owner's alone; stop sharing it, or link another` }
+    }
     input.slug = found.slug
     input.base_version = found.version
-    if (found.read !== 'owner') {
-      shared = found.read
-      input.shared_live = found.read
-      if (found.read === 'public') input.artifact_title = found.title
-    }
   }
   const reply = await callTool($, input, PUBLISH_MS)
   if (reply.kind === 'unavailable') return reply
   if (reply.kind !== 'ok') {
-    return /\bconflict\b|\(HTTP 409\)/i.test(reply.text) ? { kind: 'unviewed', text: reply.text } : { kind: 'refused', text: reply.text }
+    return reply.kind === 'error' && /"conflict":\s*true/.test(reply.text) ? { kind: 'unviewed', text: reply.text } : { kind: 'refused', text: reply.text }
   }
   const published = firstJson(reply.text)
   const { slug, version } = published ?? {}
@@ -416,19 +443,47 @@ export async function publishPage(
   }
   noteSlug(link, slug)
   if (declaresPage(published?.capabilities, rules)) return { kind: 'ok', url: link }
-  const declare: Record<string, unknown> & { tool: string } = {
-    tool: `${prefix}declare_capabilities`,
-    slug,
-    base_version: version,
-    capabilities: { db: { rules }, user: {} },
+  const declared = await callTool(
+    $,
+    { tool: `${prefix}declare_capabilities`, slug, base_version: version, capabilities: { db: { rules }, user: {} } },
+    PUBLISH_MS,
+  )
+  if (declared.kind !== 'ok') {
+    const why = declared.kind === 'unavailable' ? declared.why : declared.text
+    return { kind: 'refused', text: `the page was published, but its database could not be declared (${why}). Run /humantray-page again` }
   }
-  if (shared !== undefined) declare.shared_live = shared
-  if (shared === 'public') declare.artifact_title = published?.title
-  const declared = await callTool($, declare, PUBLISH_MS)
-  if (declared.kind === 'unavailable') return declared
-  if (declared.kind !== 'ok') return { kind: 'refused', text: `the page was published, but its database could not be declared (${declared.text})` }
-  // Whether the rules took is for the caller's probe to say, as on the built-in route.
   return { kind: 'ok', url: link }
+}
+
+/**
+ * Whether the database's stored rules are exactly `rules`, as `db_rules_get`
+ * reads them: one rule per line in the data block. Anything unreadable is
+ * `unknown`, never a match.
+ */
+export async function rulesAre($: EngineInterface, prefix: string, url: string, rules: readonly unknown[]): Promise<'same' | 'other' | 'unknown'> {
+  const target = await slugOf($, prefix, url)
+  if (!('slug' in target)) return 'unknown'
+  const reply = await callTool($, { tool: `${prefix}db_rules_get`, slug: target.slug })
+  return parseRules(reply, rules)
+}
+
+/** Reads a `db_rules_get` reply against the rules wanted. */
+export function parseRules(reply: Reply, rules: readonly unknown[]): 'same' | 'other' | 'unknown' {
+  if (reply.kind !== 'ok') return 'unknown'
+  const summary = firstJson(reply.text)
+  if (summary === undefined) return 'unknown'
+  const lines = dataLines(reply.text, summary)
+  if (lines === undefined) return 'unknown'
+  const stored: unknown[] = []
+  for (const line of lines === 'none' ? [] : lines) {
+    try {
+      stored.push(JSON.parse(line))
+    } catch {
+      return 'unknown'
+    }
+  }
+  if (summary.count !== stored.length) return 'unknown'
+  return sameRules(stored, rules) ? 'same' : 'other'
 }
 
 /** Stops this session's watch on the artifact. Best effort: a local session has none to stop. */

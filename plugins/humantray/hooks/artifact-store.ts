@@ -19,6 +19,7 @@ import {
   listPage as mcpListPage,
   publishPage as mcpPublishPage,
   queryDocs as mcpQueryDocs,
+  rulesAre as mcpRulesAre,
   setDoc as mcpSetDoc,
   stopWatch as mcpStopWatch,
   routeOf,
@@ -30,18 +31,19 @@ import { type RowRead, ROW_SCHEMA, checkItemRow, checkMeta, checkResponseRow, co
 export { CALL_MS, type Reply, callTool, withDeadline } from './call'
 
 /**
- * The MCP route's tool prefix, once a built-in call found its tool missing
- * and the session offers the claude-artifacts server's tools instead; from
- * then on every call takes that route. Per module instance: a reload starts
- * on the built-in tools again. A session with the built-in tools never asks
- * which tools it has.
+ * The MCP route's tool prefix, set once the engine rejected a built-in call
+ * and the session's tool list offers the claude-artifacts server's tools in
+ * place of the built-in ones; from then on every call takes that route. Per
+ * module instance: a reload starts on the built-in tools again. A session
+ * whose built-in calls are answered never lists its tools; one with neither
+ * set lists them on each rejected call, within `CALL_MS`.
  */
 let mcpPrefix: string | undefined
 
 /** A built-in call whose tool is missing where the MCP route is there: the caller starts again on that route. */
 const MISSING = Symbol('the built-in tool is missing')
 
-/** Calls a built-in tool as `callTool` does; MISSING when the engine has no such tool and the MCP route is there. */
+/** Calls a built-in tool as `callTool` does; MISSING when the engine rejected the call and the MCP route is there. */
 async function builtin($: EngineInterface, input: Record<string, unknown> & { tool: string }): Promise<Reply | typeof MISSING> {
   const reply = await callTool($, input)
   if (reply.kind !== 'unavailable' || reply.thrown !== true) return reply
@@ -613,13 +615,16 @@ export async function stopWatch($: EngineInterface, url: string): Promise<void> 
  */
 export async function checkRules($: EngineInterface, url: string): Promise<'owner-only' | 'open' | 'unknown'> {
   if (mcpPrefix !== undefined) {
+    // The server's refusal is a bare not-found, so the stored rules are read too: owner-only needs both.
     const written = await mcpSetDoc($, mcpPrefix, url, 'meta', 'rules-probe', { probe: true }, undefined, 'admin')
-    if (written.kind === 'refused' || written.kind === 'missing') return 'owner-only'
     if (written.kind === 'ok') {
       await mcpDeleteDocs($, mcpPrefix, url, [{ collection: 'meta', id: 'rules-probe', version: written.version }])
       return 'open'
     }
-    return written.kind === 'exists' ? 'open' : 'unknown'
+    if (written.kind === 'exists') return 'open'
+    if (written.kind !== 'refused') return 'unknown'
+    const stored = await mcpRulesAre($, mcpPrefix, url, PAGE_RULES)
+    return stored === 'same' ? 'owner-only' : stored === 'other' ? 'open' : 'unknown'
   }
   const reply = await builtin($, {
     tool: 'ArtifactData',

@@ -70,7 +70,9 @@ async function publish(
     const published = await publishPage($, copy, url, title)
     if (published.kind === 'unviewed') return { unviewed: published.text }
     if (published.kind === 'refused') {
-      return { error: `the publish was refused (${published.text}). Run /humantray-page from a cloud session.` }
+      // A local mod's publish needs a person; elsewhere the refusal says what to do.
+      const hint = /needs a person's approval/i.test(published.text) ? ' Run /humantray-page from a cloud session.' : ''
+      return { error: `the publish was refused (${published.text}).${hint}` }
     }
     if (published.kind === 'unavailable') return { error: `the publish did not go through (${published.why})` }
     await stopWatch($, published.url)

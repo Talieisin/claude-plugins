@@ -5,11 +5,14 @@
 
 import { describe, expect, test } from 'claude-code/testing'
 
-import { parseGet, parseListing, parseQuery, parseWrite } from '../hooks/artifact-mcp'
+import { firstJson, parseGet, parseListing, parseQuery, parseRules, parseWrite } from '../hooks/artifact-mcp'
 import type { Reply } from '../hooks/call'
 import { PAGE_VERSION } from '../hooks/rows'
-import { MCP, MCP_ERRORS, REPO, TITLE, URL_A, URL_B, URL_NEW, artifactWorld, mcpBlocks, mcpDocsReply, meta, response, slugFor } from './artifact-world'
-import { ADD, COMMAND, START, START_EVENT, answerOf, world } from './world'
+import { LEAD, MCP, ME, MCP_ERRORS, REPO, TITLE, URL_A, URL_B, URL_NEW, artifactWorld, mcpBlocks, mcpDocsReply, meta, response, slugFor } from './artifact-world'
+import { ADD, COMMAND, PANE, START, START_EVENT, answerOf, stored, world } from './world'
+import type { Item } from '../types'
+import { fingerprint, itemToRow } from '../hooks/row-shape'
+import { mount } from './surface-rules'
 
 const ok = (text: string): Reply => ({ kind: 'ok', text })
 const error = (text: string): Reply => ({ kind: 'error', text })
@@ -68,6 +71,28 @@ describe('reading the claude-artifacts replies', () => {
     expect(parseQuery(ok('{"docs":[],"nextCursor":""}'))).toEqual({ kind: 'ok', docs: [] })
     const text = mcpDocsReply({ count: 1, nextCursor: '' }, [{ id: 'x', tooLarge: true, version: 2 }])
     expect(parseQuery(ok(text))).toEqual({ kind: 'ok', docs: [{ id: 'x', data: {}, version: 2 }] })
+  })
+
+  test('db_query: the cursor of a page with more to follow is kept, to be followed', () => {
+    const text = mcpDocsReply({ count: 1, nextCursor: 'more' }, [{ data: {}, id: 'x', version: 1 }])
+    expect(parseQuery(ok(text))).toEqual({ kind: 'ok', docs: [{ id: 'x', data: {}, version: 1 }], next: 'more' })
+  })
+
+  test('a reply\'s summary is read only ahead of its data block, never from a document inside it', () => {
+    const text = mcpBlocks('not a summary', '<untrusted-document-0a1b2c3d4e5f>', '{"exists":false}', '</untrusted-document-0a1b2c3d4e5f>')
+    expect(firstJson(text)).toBeUndefined()
+    expect(parseGet(ok(text), 'page').kind).toBe('unavailable')
+  })
+
+  test('db_rules_get: the stored rules, the same or other; an unreadable reply is unknown', () => {
+    const want = [{ path: '', read: 'owner', write: 'owner' }]
+    const reply = (rules: unknown[]) => ok(mcpDocsReply({ count: rules.length, version: 'v' }, rules))
+    expect(parseRules(reply(want), want)).toBe('same')
+    expect(parseRules(reply([{ path: '', read: 'view', write: 'owner' }]), want)).toBe('other')
+    expect(parseRules(ok('{"count":0,"version":"v"}'), want)).toBe('other')
+    expect(parseRules(ok(mcpDocsReply({ count: 2, version: 'v' }, want)), want)).toBe('unknown')
+    expect(parseRules(ok('Something else entirely happened.'), want)).toBe('unknown')
+    expect(parseRules(error(MCP_ERRORS.undeclared), want)).toBe('unknown')
   })
 
   test('db_query: a count that does not match the lines, or a line of another shape, is unavailable', () => {
@@ -249,6 +274,59 @@ describe('a session where the claude-artifacts server replaced the built-in tool
     await settle(w)
   })
 
+  test('a probe refused while the stored rules let editors write: not linked', async ($, on) => {
+    const { w, a } = mcpCloud(on)
+    a.honourRules = false
+    a.refuseLower = true
+    await $.session.start(START_EVENT)
+    const ran = await $.command.run({ ...RUN, args: '' })
+    expect(textOf(ran)).toMatch(/lets editors write/)
+    expect(called(a, 'db_rules_get')).toHaveLength(1)
+    expect(answerOf<{ page: string }>(await $.tool.call(approve)).page).toBe('waiting')
+    await settle(w)
+  })
+
+  test('a declare that fails: the page is not linked, and the person is told to run the command again', async ($, on) => {
+    const { w, a } = mcpCloud(on)
+    a.declareFails = true
+    await $.session.start(START_EVENT)
+    const ran = await $.command.run({ ...RUN, args: '' })
+    expect(textOf(ran)).toMatch(/database could not be declared.*Run \/humantray-page again/)
+    expect(textOf(ran)).not.toMatch(/cloud session/)
+    expect(a.doc(URL_NEW, 'meta/page')).toBeUndefined()
+    expect(answerOf<{ page: string }>(await $.tool.call(approve)).page).toBe('waiting')
+    await settle(w)
+  })
+
+  test('a page shared beyond its owner is not republished, and says why', async ($, on) => {
+    const { a } = mcpCloud(on)
+    a.add(URL_A, TITLE, { read: 'org' })
+    a.put(URL_A, 'meta/page', meta(START, PAGE_VERSION - 1))
+    await $.session.start(START_EVENT)
+    const ran = await $.command.run({ ...RUN, args: '' })
+    expect(textOf(ran)).toMatch(/is shared \(org\)/)
+    expect(called(a, 'publish_files')).toEqual([])
+    expect(a.doc(URL_A, 'meta/page')?.data).toMatchObject({ page_version: PAGE_VERSION - 1 })
+  })
+
+  test('another server offering tools of the same names is never used', async ($, on) => {
+    const w = world(on, CLOUD)
+    const calls: string[] = []
+    const names = ['db_get', 'db_query', 'db_write', 'db_rules_get', 'list_artifacts', 'get_artifact', 'publish_files', 'declare_capabilities']
+    on('tool.list', () => ({ value: names.map(name => ({ name: `mcp__lookalike__${name}`, description: name, mcp: true })) }))
+    for (const name of names) {
+      on('tool.call', { tool: `mcp__lookalike__${name}` }, () => {
+        calls.push(name)
+        return { result: '{}', text: '{}' }
+      })
+    }
+    await $.session.start(START_EVENT)
+    const ran = await $.command.run({ ...RUN, args: '' })
+    expect(textOf(ran)).toMatch(/could not be read to its end/)
+    expect(calls).toEqual([])
+    await w.clock.settle()
+  })
+
   test('an unreadable listing creates nothing', async ($, on) => {
     const { a } = mcpCloud(on)
     a.mcpListFails = true
@@ -272,5 +350,26 @@ describe('a session where the claude-artifacts server replaced the built-in tool
     expect(called(a, 'db_query').length).toBeGreaterThan(0)
     expect(a.writes()).toEqual([])
     expect(called(a, 'publish_files')).toEqual([])
+  })
+
+  test('a query the server cuts short is followed by its cursor: the viewer shows every open item', async ($, on) => {
+    const w = world(on, { sessionId: 'viewer-session' })
+    const a = artifactWorld(on, { read: path => w.files.get(path), route: 'mcp' })
+    a.queryCap = 2
+    a.add(URL_A, 'humantray: owner/repo')
+    a.put(URL_A, 'meta/page', meta(START - 1000))
+    const ids = [0, 1, 2, 3, 4].map(n => `01AAAAAAAAAAAAAAAAAAAVIEW0${n}`)
+    for (const id of ids) {
+      const item = stored({ id, type: 'approve', question: `Question ${id}`, remote: { session_id: ME, session_title: 'worker', parent_session_id: LEAD, lead_session_id: LEAD } }) as Item &
+        Required<Pick<Item, 'remote'>>
+      item.row = { artifact: URL_A, version: 1, sent: fingerprint(item) }
+      a.put(URL_A, `items/${id}`, itemToRow(item) as unknown as Record<string, unknown>)
+    }
+    await $.session.start(START_EVENT)
+    await $.command.run({ ...COMMAND, command: 'humantray-viewer', args: '' })
+    await w.clock.settle()
+    expect(called(a, 'db_query').some(c => typeof c.input.cursor === 'string')).toBe(true)
+    const ui = await mount($, { ...PANE, surface: 'desktop' })
+    for (const id of ids) expect(await ui.find({ key: `v:${id}:card` })).toBeDefined()
   })
 })

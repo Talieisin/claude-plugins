@@ -35,6 +35,8 @@ export type Artifact = {
   published: number
   /** The page source each publish sent, in order. */
   html: string[]
+  /** The MCP route: who it is shared with, as get_artifact says (`owner` unless set). */
+  read?: string
 }
 
 export type Call = { tool: string; input: Record<string, unknown> }
@@ -89,6 +91,12 @@ export type ArtifactWorld = {
   declared: Map<string, unknown>
   /** The MCP route: answer every list_artifacts call with an error. */
   mcpListFails: boolean
+  /** The MCP route: answer every declare_capabilities call with an error. */
+  declareFails: boolean
+  /** The MCP route: refuse every write made as a lower role, whatever the rules. */
+  refuseLower: boolean
+  /** The MCP route: the most documents one unsorted db_query page holds, the rest behind a cursor. */
+  queryCap: number
 }
 
 /** The MCP server's tool prefix, as a session names its tools. */
@@ -185,6 +193,9 @@ export function artifactWorld(
       ),
     declared: new Map(),
     mcpListFails: false,
+    declareFails: false,
+    refuseLower: false,
+    queryCap: 1000,
   }
 
   on('mcp.call', (_, e) => {
@@ -425,7 +436,7 @@ function mcpTools(
     favicon: '',
     folder_audience: 'owner',
     icon: 'Mailbox',
-    read: 'owner',
+    read: art.read ?? 'owner',
     slug: slugFor(art.url),
     title: art.title,
     url: art.url,
@@ -503,6 +514,7 @@ function mcpTools(
     const input = record(`${MCP}declare_capabilities`, e)
     const art = bySlug(input.slug)
     if (art === undefined) return fail('not found')
+    if (a.declareFails) return fail('declare_capabilities failed (HTTP 503): the artifact service could not be reached')
     if (input.base_version !== versionOf(art)) return fail(`declare_capabilities failed (HTTP 409): ${JSON.stringify({ conflict: true, live: versionOf(art) })}`)
     const rules = (input.capabilities as { db?: { rules?: unknown } } | undefined)?.db?.rules
     a.declared.set(artifactId(art.url), a.honourRules ? rules : [])
@@ -524,6 +536,7 @@ function mcpTools(
     return art
   }
   const lower = (input: Record<string, unknown>, art: Artifact) => input.asLevel !== undefined && art.ownerOnly
+  const refusedLower = (input: Record<string, unknown>, art: Artifact) => lower(input, art) || (input.asLevel !== undefined && a.refuseLower)
 
   const dbCall = (tool: string, answer: (input: Record<string, unknown>, art: Artifact) => ReturnType<typeof ok> | ReturnType<typeof fail>) => {
     on('tool.call', { tool: `${MCP}${tool}` }, async (_, e) => {
@@ -544,6 +557,18 @@ function mcpTools(
       return answer(input, art)
     })
   }
+
+  dbCall('db_rules_get', (_, art) => {
+    const rules = (declaredOf(art) ?? []) as unknown[]
+    if (rules.length === 0) return ok(JSON.stringify({ count: 0, version: versionOf(art) }))
+    return ok(
+      mcpBlocks(
+        JSON.stringify({ notice: NOTICE.replace("database documents", "database rules"), count: rules.length, version: versionOf(art) }),
+        `<untrusted-document-${MCP_NONCE}>\n${rules.map(rule => JSON.stringify(rule)).join('\n')}\n</untrusted-document-${MCP_NONCE}>`,
+        REMINDER,
+      ),
+    )
+  })
 
   dbCall('db_get', (input, art) => {
     const path = String(input.path)
@@ -571,11 +596,15 @@ function mcpTools(
     } else {
       found.sort((x, y) => (x.id < y.id ? -1 : 1))
     }
-    found = found.slice(0, typeof input.limit === 'number' ? input.limit : 100)
-    if (found.length === 0) return ok(JSON.stringify({ docs: [], nextCursor: '' }))
+    const from = typeof input.cursor === 'string' ? Number(input.cursor.replace('qcur-', '')) : 0
+    const take = Math.min(typeof input.limit === 'number' ? input.limit : 100, order === undefined ? a.queryCap : Number.POSITIVE_INFINITY)
+    const rest = found.length - from - take
+    found = found.slice(from, from + take)
+    const nextCursor = order === undefined && rest > 0 ? `qcur-${from + take}` : ''
+    if (found.length === 0) return ok(JSON.stringify({ docs: [], nextCursor }))
     return ok(
       mcpDocsReply(
-        { count: found.length, nextCursor: '' },
+        { count: found.length, nextCursor },
         found.map(({ id, doc }) => ({ data: doc.data, id, updatedAt: '2026-01-01T00:00:00.000000Z', version: doc.version })),
       ),
     )
@@ -583,7 +612,7 @@ function mcpTools(
 
   dbCall('db_write', (input, art) => {
     const ops = (input.ops ?? []) as Array<{ op: string; path: string; data?: Record<string, unknown>; ifVersion?: number }>
-    if (lower(input, art)) return fail(MCP_ERRORS.refused)
+    if (refusedLower(input, art)) return fail(MCP_ERRORS.refused)
     for (const [index, op] of ops.entries()) {
       const old = art.docs.get(op.path)
       if (old !== undefined && op.ifVersion === undefined) return fail(MCP_ERRORS.exists)
