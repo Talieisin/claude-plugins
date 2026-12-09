@@ -1,7 +1,9 @@
 // The artifact store adapter (#33): every call humantray makes to the
 // repository's artifact and its database goes through here, as the mod's own
 // `$.tool.call` on the built-in `Artifact`, `ArtifactData` and
-// `ArtifactComments` tools.
+// `ArtifactComments` tools; or, in a session where the claude-artifacts MCP
+// server replaced them, on that server's tools (artifact-mcp.ts). Each call
+// below picks the route; what it returns is the same either way.
 //
 // Their replies are text, not records, and the wording is the tools' own and
 // unversioned (#31). So every reply is parsed defensively: a shape this file
@@ -11,64 +13,44 @@
 
 import type { EngineInterface } from 'claude-code'
 
+import {
+  deleteDocs as mcpDeleteDocs,
+  getDoc as mcpGetDoc,
+  listPage as mcpListPage,
+  publishPage as mcpPublishPage,
+  queryDocs as mcpQueryDocs,
+  rulesAre as mcpRulesAre,
+  setDoc as mcpSetDoc,
+  stopWatch as mcpStopWatch,
+  routeOf,
+} from './artifact-mcp'
+import { type Reply, callTool } from './call'
 import type { Item, ItemRow, MetaPage, ResponseRow } from '../types'
 import { type RowRead, ROW_SCHEMA, checkItemRow, checkMeta, checkResponseRow, countsAsAnswer, isTitleFor, itemToRow, pickArtifact, titleFor } from './rows'
 
-/** How long one tool call may take before the caller stops waiting for it. */
-export const CALL_MS = 5_000
+export { CALL_MS, type Reply, callTool, withDeadline } from './call'
 
-/** A reply, read: what the caller can act on. */
-export type Reply =
-  | { kind: 'ok'; text: string }
-  /** The tool ran and reported an error; `text` says which. */
-  | { kind: 'error'; text: string }
-  /** A local mod's write: "needs a person's approval, and a mod's own call can't ask for it". */
-  | { kind: 'needs-person'; text: string }
-  /** Any other deny: refused for this call only. */
-  | { kind: 'denied'; text: string }
-  /** No answer in time, the tool missing, or a reply of no known shape. */
-  | { kind: 'unavailable'; why: string }
+/**
+ * The MCP route's tool prefix, set once the engine rejected a built-in call
+ * and the session's tool list offers the claude-artifacts server's tools in
+ * place of the built-in ones; from then on every call takes that route. Per
+ * module instance: a reload starts on the built-in tools again. A session
+ * whose built-in calls are answered never lists its tools; one with neither
+ * set lists them on each rejected call, within `CALL_MS`.
+ */
+let mcpPrefix: string | undefined
 
-const NEEDS_PERSON = /needs a person's approval/i
+/** A built-in call whose tool is missing where the MCP route is there: the caller starts again on that route. */
+const MISSING = Symbol('the built-in tool is missing')
 
-/** Waits for `work` at most `ms`, on the engine's clock; the wait never outlives the call. */
-export async function withDeadline<T>($: EngineInterface, work: Promise<T>, ms: number): Promise<T | 'timeout'> {
-  const stop = new AbortController()
-  try {
-    return await Promise.race([
-      work,
-      $.clock.sleep(ms, { signal: stop.signal }).then(
-        () => 'timeout' as const,
-        () => 'timeout' as const,
-      ),
-    ])
-  } finally {
-    stop.abort()
-  }
-}
-
-type LooseCall = (input: Record<string, unknown> & { tool: string }) => Promise<{
-  deny?: string
-  isError?: true
-  text?: string
-  result?: unknown
-}>
-
-/** Calls a built-in tool as the mod, with a time limit. Never throws. */
-export async function callTool($: EngineInterface, input: Record<string, unknown> & { tool: string }): Promise<Reply> {
-  let ran: Awaited<ReturnType<LooseCall>> | 'timeout'
-  try {
-    ran = await withDeadline($, ($.tool.call as unknown as LooseCall)(input), CALL_MS)
-  } catch (error) {
-    return { kind: 'unavailable', why: String(error) }
-  }
-  if (ran === 'timeout') return { kind: 'unavailable', why: `no answer within ${CALL_MS} ms` }
-  if (typeof ran.deny === 'string') {
-    return NEEDS_PERSON.test(ran.deny) ? { kind: 'needs-person', text: ran.deny } : { kind: 'denied', text: ran.deny }
-  }
-  const text = typeof ran.text === 'string' ? ran.text : typeof ran.result === 'string' ? ran.result : undefined
-  if (text === undefined) return { kind: 'unavailable', why: 'the reply carried no text' }
-  return ran.isError === true ? { kind: 'error', text } : { kind: 'ok', text }
+/** Calls a built-in tool as `callTool` does; MISSING when the engine rejected the call and the MCP route is there. */
+async function builtin($: EngineInterface, input: Record<string, unknown> & { tool: string }): Promise<Reply | typeof MISSING> {
+  const reply = await callTool($, input)
+  if (reply.kind !== 'unavailable' || reply.thrown !== true) return reply
+  const route = await routeOf($)
+  if (route.kind !== 'mcp') return reply
+  mcpPrefix = route.prefix
+  return MISSING
 }
 
 /** One document as a read gives it. */
@@ -162,7 +144,9 @@ function readOf(reply: Reply): Read {
 
 /** One document, or none. */
 export async function getDoc($: EngineInterface, url: string, collection: string, id: string): Promise<Read> {
-  return readOf(await callTool($, { tool: 'ArtifactData', action: 'get', url, collection, doc_id: id }))
+  if (mcpPrefix !== undefined) return mcpGetDoc($, mcpPrefix, url, collection, id)
+  const reply = await builtin($, { tool: 'ArtifactData', action: 'get', url, collection, doc_id: id })
+  return reply === MISSING ? getDoc($, url, collection, id) : readOf(reply)
 }
 
 /** A filtered read of one page of up to `limit` documents. */
@@ -172,7 +156,9 @@ export async function queryDocs(
   collection: string,
   query: { where?: unknown[][]; order_by?: { field: string; direction?: 'asc' | 'desc' }; limit?: number },
 ): Promise<Read> {
-  return readOf(await callTool($, { tool: 'ArtifactData', action: 'query', url, collection, query }))
+  if (mcpPrefix !== undefined) return mcpQueryDocs($, mcpPrefix, url, collection, query)
+  const reply = await builtin($, { tool: 'ArtifactData', action: 'query', url, collection, query })
+  return reply === MISSING ? queryDocs($, url, collection, query) : readOf(reply)
 }
 
 /** Writes a whole document: a create when `ifVersion` is absent, else pinned. */
@@ -184,9 +170,11 @@ export async function setDoc(
   data: Record<string, unknown>,
   ifVersion?: number,
 ): Promise<Written> {
+  if (mcpPrefix !== undefined) return mcpSetDoc($, mcpPrefix, url, collection, id, data, ifVersion)
   const input: Record<string, unknown> & { tool: string } = { tool: 'ArtifactData', action: 'set', url, collection, doc_id: id, data }
   if (ifVersion !== undefined) input.if_version = ifVersion
-  return parseWrite(await callTool($, input))
+  const reply = await builtin($, input)
+  return reply === MISSING ? setDoc($, url, collection, id, data, ifVersion) : parseWrite(reply)
 }
 
 /** Deletes documents, each pinned, in one batch of at most 50. */
@@ -196,8 +184,10 @@ export async function deleteDocs(
   docs: Array<{ collection: string; id: string; version: number }>,
 ): Promise<'ok' | 'failed'> {
   if (docs.length === 0) return 'ok'
+  if (mcpPrefix !== undefined) return mcpDeleteDocs($, mcpPrefix, url, docs)
   const writes = docs.slice(0, 50).map(doc => ({ op: 'delete', collection: doc.collection, doc_id: doc.id, if_version: doc.version }))
-  const reply = await callTool($, { tool: 'ArtifactData', action: 'batch', url, writes })
+  const reply = await builtin($, { tool: 'ArtifactData', action: 'batch', url, writes })
+  if (reply === MISSING) return deleteDocs($, url, docs)
   return reply.kind === 'ok' && /\bcommitted\b|\bapplied\b|\bdeleted\b/i.test(reply.text) ? 'ok' : 'failed'
 }
 
@@ -429,48 +419,52 @@ export function parseListing(text: string): { listed: Listed[]; next?: string } 
   return next === undefined ? { listed } : { listed, next }
 }
 
-/** Every artifact of the person's whose title is this repository's, or why the listing could not be read to its end. */
-export async function listTitled(
+/**
+ * Every artifact of the person's whose title `keep` accepts, or why the
+ * listing could not be read to its end. The MCP route lists only the
+ * artifacts whose title or description holds "humantray", which every title
+ * kept here does.
+ */
+async function listOwn(
   $: EngineInterface,
-  repo: string,
+  keep: (title: string) => boolean,
 ): Promise<{ kind: 'ok'; listed: Listed[] } | { kind: 'unavailable'; why: string }> {
   const found: Listed[] = []
   let token: string | undefined
   for (let page = 0; page < 25; page++) {
-    const input: Record<string, unknown> & { tool: string } = { tool: 'Artifact', action: 'list', limit: 200, scope: 'mine' }
-    if (token !== undefined) input.page_token = token
-    const reply = await callTool($, input)
-    if (reply.kind !== 'ok') return { kind: 'unavailable', why: reply.kind === 'unavailable' ? reply.why : reply.text }
-    const read = parseListing(reply.text)
-    if (read === undefined) return { kind: 'unavailable', why: 'an unrecognised listing' }
-    for (const each of read.listed) if (isTitleFor(each.title, repo)) found.push(each)
+    let read: { listed: Listed[]; next?: string }
+    if (mcpPrefix !== undefined) {
+      const listed = await mcpListPage($, mcpPrefix, 'humantray', token)
+      if (listed.kind !== 'ok') return listed
+      read = listed
+    } else {
+      const input: Record<string, unknown> & { tool: string } = { tool: 'Artifact', action: 'list', limit: 200, scope: 'mine' }
+      if (token !== undefined) input.page_token = token
+      const reply = await builtin($, input)
+      if (reply === MISSING) return listOwn($, keep)
+      if (reply.kind !== 'ok') return { kind: 'unavailable', why: reply.kind === 'unavailable' ? reply.why : reply.text }
+      const parsed = parseListing(reply.text)
+      if (parsed === undefined) return { kind: 'unavailable', why: 'an unrecognised listing' }
+      read = parsed
+    }
+    for (const each of read.listed) if (keep(each.title)) found.push({ title: each.title, url: each.url })
     if (read.next === undefined) return { kind: 'ok', listed: found }
     token = read.next
   }
   return { kind: 'unavailable', why: 'the listing did not end within 25 pages' }
 }
 
+/** Every artifact of the person's whose title is this repository's, or why the listing could not be read to its end. */
+export function listTitled($: EngineInterface, repo: string): Promise<{ kind: 'ok'; listed: Listed[] } | { kind: 'unavailable'; why: string }> {
+  return listOwn($, title => isTitleFor(title, repo))
+}
+
 /**
  * Every artifact of the person's whose title begins `humantray: `, any
  * repository (the viewer, #32), or why the listing could not be read to its end.
  */
-export async function listHumantrays(
-  $: EngineInterface,
-): Promise<{ kind: 'ok'; listed: Listed[] } | { kind: 'unavailable'; why: string }> {
-  const found: Listed[] = []
-  let token: string | undefined
-  for (let page = 0; page < 25; page++) {
-    const input: Record<string, unknown> & { tool: string } = { tool: 'Artifact', action: 'list', limit: 200, scope: 'mine' }
-    if (token !== undefined) input.page_token = token
-    const reply = await callTool($, input)
-    if (reply.kind !== 'ok') return { kind: 'unavailable', why: reply.kind === 'unavailable' ? reply.why : reply.text }
-    const read = parseListing(reply.text)
-    if (read === undefined) return { kind: 'unavailable', why: 'an unrecognised listing' }
-    for (const each of read.listed) if (/^humantray: \S/i.test(each.title.trim())) found.push(each)
-    if (read.next === undefined) return { kind: 'ok', listed: found }
-    token = read.next
-  }
-  return { kind: 'unavailable', why: 'the listing did not end within 25 pages' }
+export function listHumantrays($: EngineInterface): Promise<{ kind: 'ok'; listed: Listed[] } | { kind: 'unavailable'; why: string }> {
+  return listOwn($, title => /^humantray: \S/i.test(title.trim()))
 }
 
 /**
@@ -567,8 +561,9 @@ const PUBLISHED = /^Published .* at (https:\/\/claude\.ai\/(?:code\/)?artifact\/
 const UNVIEWED = /viewed the live version/i
 
 /**
- * Publishes the page from `file`: a new private artifact, or a new version of
- * `url`. Never pinned. Returns the artifact's URL.
+ * Publishes the page from `file`: a new private artifact titled `title` (the
+ * built-in route takes the title from the file), or a new version of `url`.
+ * Never pinned. Returns the artifact's URL.
  *
  * Over an existing artifact the tool publishes only once this session has
  * seen its live version, so the page is read first (#58). A failed read does
@@ -580,10 +575,12 @@ export async function publishPage(
   $: EngineInterface,
   file: string,
   url: string | undefined,
+  title: string,
 ): Promise<
   { kind: 'ok'; url: string } | { kind: 'unviewed'; text: string } | { kind: 'refused'; text: string } | { kind: 'unavailable'; why: string }
 > {
-  if (url !== undefined) await callTool($, { tool: 'Artifact', action: 'read', url })
+  if (mcpPrefix !== undefined) return mcpPublishPage($, mcpPrefix, file, url, title, PAGE_RULES)
+  if (url !== undefined && (await builtin($, { tool: 'Artifact', action: 'read', url })) === MISSING) return publishPage($, file, url, title)
   const input: Record<string, unknown> & { tool: string } = {
     tool: 'Artifact',
     action: 'publish',
@@ -593,7 +590,8 @@ export async function publishPage(
   }
   if (url === undefined) input.icon = 'inbox'
   else input.url = url
-  const reply = await callTool($, input)
+  const reply = await builtin($, input)
+  if (reply === MISSING) return publishPage($, file, url, title)
   if ((reply.kind === 'needs-person' || reply.kind === 'denied' || reply.kind === 'error') && UNVIEWED.test(reply.text)) {
     return { kind: 'unviewed', text: reply.text }
   }
@@ -606,7 +604,8 @@ export async function publishPage(
 
 /** Stops the watch a publish starts for this session. Best effort. */
 export async function stopWatch($: EngineInterface, url: string): Promise<void> {
-  await callTool($, { tool: 'ArtifactComments', action: 'watch', url, on: false })
+  if (mcpPrefix !== undefined) return mcpStopWatch($, mcpPrefix, url)
+  if ((await builtin($, { tool: 'ArtifactComments', action: 'watch', url, on: false })) === MISSING) return stopWatch($, url)
 }
 
 /**
@@ -615,7 +614,19 @@ export async function stopWatch($: EngineInterface, url: string): Promise<void> 
  * deleted again.
  */
 export async function checkRules($: EngineInterface, url: string): Promise<'owner-only' | 'open' | 'unknown'> {
-  const reply = await callTool($, {
+  if (mcpPrefix !== undefined) {
+    // The server's refusal is a bare not-found, so the stored rules are read too: owner-only needs both.
+    const written = await mcpSetDoc($, mcpPrefix, url, 'meta', 'rules-probe', { probe: true }, undefined, 'admin')
+    if (written.kind === 'ok') {
+      await mcpDeleteDocs($, mcpPrefix, url, [{ collection: 'meta', id: 'rules-probe', version: written.version }])
+      return 'open'
+    }
+    if (written.kind === 'exists') return 'open'
+    if (written.kind !== 'refused') return 'unknown'
+    const stored = await mcpRulesAre($, mcpPrefix, url, PAGE_RULES)
+    return stored === 'same' ? 'owner-only' : stored === 'other' ? 'open' : 'unknown'
+  }
+  const reply = await builtin($, {
     tool: 'ArtifactData',
     action: 'set',
     url,
@@ -624,6 +635,7 @@ export async function checkRules($: EngineInterface, url: string): Promise<'owne
     data: { probe: true },
     as_level: 'admin',
   })
+  if (reply === MISSING) return checkRules($, url)
   const written = parseWrite(reply)
   if (written.kind === 'refused' || written.kind === 'missing') return 'owner-only'
   if (written.kind === 'ok') {
