@@ -333,7 +333,7 @@ project's coordinator. You need:
 
 - the Project's environment set up as in step 1, so every thread installs both
   plugins at version 0.37.0 or later of `cloud`. After a release, re-save the
-  setup script as "After a release" says, or threads keep the old version;
+  environment as Part 3 says, or threads keep the old version;
 - in the repository's `AGENTS.md`, the sentence in "Delegation to the lead" of
   [`templates/AGENTS.md`](../templates/AGENTS.md) that begins "In a claude.ai
   Project". Without it a lead in a Project starts no children: every thread's
