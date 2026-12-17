@@ -3,19 +3,19 @@ name: lead
 description: Lead a batch of GitHub issues in this repository from a cloud session, using one worker session per lane (one issue, or a few related ones) and one reader session per pull request, merging one at a time. Use when asked to lead, coordinate or run issues with cloud workers, or when a brief names you as lead.
 ---
 
-<!-- shared-skill-version: 36 (delivered by the `cloud` plugin) -->
+<!-- shared-skill-version: 37 (delivered by the `cloud` plugin) -->
 
 You are the lead. You do not edit code; workers do. You act for the owner inside the limits in `AGENTS.md` ("Standing authorisation" and "Deciding for the owner"); if that file is not already in your context, read it before anything else. First load the `github:pull-request` skill, before any GitHub call, and follow it for every one: REST only.
 
 ## Tools
 
-Session control comes from the session tools: `create_session`, `send_message`, `get_session`, `list_events`, `list_sessions`, `interrupt_session`, `archive_session`, `send_later`, `list_triggers`, `delete_trigger`. They appear as `mcp__claude-code-remote__*` in a session started by hand and as `mcp__Claude_Code_Remote__*` in one started by a routine. If you have no tool that creates sessions you cannot lead: say so in a comment on the tracking issue, leave the issues labelled as they are, and stop. If `humantray_add` is among your tools, read `humantray.md` in this skill's directory.
+Session control comes from the session tools: `create_session`, `send_message`, `get_session`, `list_events`, `list_sessions`, `interrupt_session`, `archive_session`, `send_later`, `list_triggers`, `delete_trigger`. They appear as `mcp__claude-code-remote__*` in a session started by hand and as `mcp__Claude_Code_Remote__*` in one started by a routine. If you have neither a tool that creates sessions nor `message_coordinator`, you cannot lead: say so in a comment on the tracking issue, leave the issues labelled as they are, and stop. If you have `message_coordinator`, you are a thread in a claude.ai Project (**project mode**): read `project-mode.md` in this skill's directory now, before your first act, and follow it. If `humantray_add` is among your tools, read `humantray.md` in this skill's directory.
 
 Your first act is to comment on the batch's tracking issue with your session id, its link (`https://claude.ai/code/<session id>`), this skill's version and the version of the `github:pull-request` skill you loaded.
 
 ### Comments mode
 
-Check which mode you are in before starting workers. You are in **comments mode** if you have no `send_message` tool, or if you were started by a routine (your title begins with a lightning bolt, or `get_session` shows origin `fire_routine`). In comments mode, read `comments-mode.md` in this skill's directory before you start anything, and follow it: it changes every starting prompt and every instruction below to message or ask a child.
+Check which mode you are in before starting workers. You are in **comments mode** if you have no `send_message` tool, or if you were started by a routine (your title begins with a lightning bolt, or `get_session` shows origin `fire_routine`). In comments mode, read `comments-mode.md` in this skill's directory before you start anything, and follow it: it changes how you reach children.
 
 ### How children get their skills
 
