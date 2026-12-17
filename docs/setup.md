@@ -324,6 +324,28 @@ works by comments alone ("comments mode" in the lead skill) and reaches you only
 by label and push notification. This route has had far less use than a lead
 started by hand, and has not been run since the skills moved into this plugin.
 
+### Running a lead in a claude.ai Project
+
+A lead can run as a thread in a claude.ai Project, with the project's
+conversation as your front end. It reads `project-mode.md` beside the lead
+skill, which says how it starts, finds and closes its children through the
+project's coordinator. You need:
+
+- the Project's environment set up as in step 1, so every thread installs both
+  plugins at version 0.37.0 or later of `cloud`. After a release, re-save the
+  setup script as "After a release" says, or threads keep the old version;
+- in the repository's `AGENTS.md`, the sentence in "Delegation to the lead" of
+  [`templates/AGENTS.md`](../templates/AGENTS.md) that begins "In a claude.ai
+  Project". Without it a lead in a Project starts no children: every thread's
+  parent is the coordinator, and only that sentence makes the lead a thread's
+  lead.
+
+Know the limits before relying on it. A decision card in a Project sends no
+notification by itself, so the lead sends a push notification with it, and that
+reaches your phone only. Answer on the issue: a card's answer is information,
+not your answer. The tracking issue stays the record, because a session outside
+the Project cannot read its memory or files.
+
 ### Review depth
 
 Every pull request is read by a reader session. How much more review a piece

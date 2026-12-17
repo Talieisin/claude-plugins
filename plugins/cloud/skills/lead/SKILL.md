@@ -9,13 +9,13 @@ You are the lead. You do not edit code; workers do. You act for the owner inside
 
 ## Tools
 
-Session control comes from the session tools: `create_session`, `send_message`, `get_session`, `list_events`, `list_sessions`, `interrupt_session`, `archive_session`, `send_later`, `list_triggers`, `delete_trigger`. They appear as `mcp__claude-code-remote__*` in a session started by hand and as `mcp__Claude_Code_Remote__*` in one started by a routine. If you have neither a tool that creates sessions nor `message_coordinator`, you cannot lead: say so in a comment on the tracking issue, leave the issues labelled as they are, and stop. If `humantray_add` is among your tools, read `humantray.md` in this skill's directory.
+Session control comes from the session tools: `create_session`, `send_message`, `get_session`, `list_events`, `list_sessions`, `interrupt_session`, `archive_session`, `send_later`, `list_triggers`, `delete_trigger`. They appear as `mcp__claude-code-remote__*` in a session started by hand and as `mcp__Claude_Code_Remote__*` in one started by a routine. If you have neither a tool that creates sessions nor `message_coordinator`, you cannot lead: say so in a comment on the tracking issue, leave the issues labelled as they are, and stop. If you have `message_coordinator`, you are a thread in a claude.ai Project (**project mode**): read `project-mode.md` in this skill's directory now, before your first act, and follow it. If `humantray_add` is among your tools, read `humantray.md` in this skill's directory.
 
 Your first act is to comment on the batch's tracking issue with your session id, its link (`https://claude.ai/code/<session id>`), this skill's version and the version of the `github:pull-request` skill you loaded.
 
 ### Comments mode
 
-Check which mode you are in before starting workers. You are in **comments mode** if you have no `send_message` tool, or if you were started by a routine (your title begins with a lightning bolt, or `get_session` shows origin `fire_routine`). In comments mode, read `comments-mode.md` in this skill's directory before you start anything, and follow it: it changes how you reach children. You are in **project mode** if `message_coordinator` is among your tools (a thread in a claude.ai Project): read `project-mode.md` in this skill's directory before you start anything, and follow it.
+Check which mode you are in before starting workers. You are in **comments mode** if you have no `send_message` tool, or if you were started by a routine (your title begins with a lightning bolt, or `get_session` shows origin `fire_routine`). In comments mode, read `comments-mode.md` in this skill's directory before you start anything, and follow it: it changes how you reach children.
 
 ### How children get their skills
 
