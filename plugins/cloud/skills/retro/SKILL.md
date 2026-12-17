@@ -3,7 +3,7 @@ name: retro
 description: Retro on batches a cloud lead ran in this repository. Measures each run from its tracking issue, pull requests and sessions, judges whether each rule in the cloud skills earned its place, checks the findings register against what the runs showed, and PROPOSES skill changes as a pull request it never merges. Use when asked for a retro on cloud runs, whether a cloud skill rule is working, or to compare runs. Not inside the run being judged, and not by a session that led a run under judgement.
 ---
 
-<!-- shared-skill-version: 36 (delivered by the `cloud` plugin) -->
+<!-- shared-skill-version: 37 (delivered by the `cloud` plugin) -->
 
 A retro judges the skills, not the sessions. Its output is evidence and proposals. It never edits a skill on `main`, never merges, and never changes a run's record.
 
@@ -33,7 +33,7 @@ One row per run, every figure with its source:
 |---|---|
 | Issues taken, pull requests merged, issues escalated or left open | issues, pull requests |
 | Wall-clock time: lead start to last merge, and to clean-up | comment and merge timestamps |
-| Sessions started, by role; sessions that stalled or were replaced | the account's session listing, matched on `parent_session_id` (a routine-started lead is not listed, its children are); the `Run record` in the report |
+| Sessions started, by role; sessions that stalled or were replaced | the account's session listing, matched on `parent_session_id` (a routine-started lead is not listed, its children are; in a claude.ai Project every thread's parent is the coordinator, so take the ids from the `Run record`); the `Run record` in the report |
 | Merges of `main` into branches, conflicts resolved, reader re-reads | commits (a merge has two parents; replay it with `git merge-tree --write-tree` to see whether it conflicted); reader comments naming a head |
 | Findings: reader (reproduced, rejected), automated reviewers, on-demand Codex | pull request comments and threads |
 | Decisions made for the owner; of those, corrected later | issue comments |
